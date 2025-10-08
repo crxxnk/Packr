@@ -4,6 +4,30 @@
 #include <vector>
 #include <fstream>
 #include <filesystem>
+#include <bitset>
+
+//! Use when add encryption, compression, etc.
+enum class bit_flags : uint8_t
+{
+    NONE = 0x00,
+    COMPRESSED = 0x02,
+    ENCRYPTED = 0x04,
+    READ_ONLY = 0x06,
+    HIDDEN = 0x08
+};
+
+bit_flags operator |(bit_flags f1, bit_flags f2) {
+    return static_cast<bit_flags>(static_cast<int>(f1) | static_cast<int>(f2));
+}
+
+bit_flags operator &(bit_flags f1, bit_flags f2) {
+    return static_cast<bit_flags>(static_cast<int>(f1) & static_cast<int>(f2));
+}
+
+std::ostream &operator <<(std::ostream &f, const bit_flags f1) {
+    f << std::bitset<8>(static_cast<uint8_t>(f1));
+    return f;
+}
 
 namespace Packr
 {
@@ -13,6 +37,7 @@ namespace Packr
         // file size must be < std::max(uint32_t)(4gb) = max package size
         uint32_t size;
         uint32_t offset;
+        bit_flags flags;
     };
     
     struct Header
@@ -27,16 +52,19 @@ namespace Packr
     private:
         std::vector<FileEntry> files;
         Header header;
+        uint32_t tbo;
     public:
-        std::string readFile(const std::string &path);
+        std::string read_file(const std::string &path);
         VFS() = default;
         void pack(const std::string &archive_name, const std::vector<std::string> &files);
         void extract(const std::string &file);
+        void read_archive_data(const std::string &file, Header &out, std::vector<FileEntry> &entries);
         void list();
+        void check_pack_errors();
     };
 }
 
-std::string Packr::VFS::readFile(const std::string &path)
+std::string Packr::VFS::read_file(const std::string &path)
 {
     if(!std::filesystem::exists(path))
         throw std::runtime_error("File does not exist.");
@@ -54,7 +82,7 @@ std::string Packr::VFS::readFile(const std::string &path)
 
 void Packr::VFS::pack(const std::string &archive_name, const std::vector<std::string> &file_names)
 {
-    std::ofstream file(archive_name, std::ios::binary);
+    std::ofstream file(archive_name + ".pck", std::ios::binary);
     if(!file)
         static_assert("Could not load file");
     
@@ -68,13 +96,14 @@ void Packr::VFS::pack(const std::string &archive_name, const std::vector<std::st
     
     for(auto &f : file_names) {
         uint32_t file_offset = file.tellp();
-        std::string data = readFile(f);
-        file.write(data.c_str(), data.size());
+        std::string data = read_file(f);
+        file.write(data.data(), data.size());
 
         FileEntry entry;
         entry.name = f;
         entry.size = data.size();
         entry.offset = file_offset;
+        entry.flags = bit_flags::NONE;
         this->files.push_back(entry);
         file_count++;
     }
@@ -84,9 +113,10 @@ void Packr::VFS::pack(const std::string &archive_name, const std::vector<std::st
     for(auto &f : this->files) {
         uint16_t nameLen = f.name.size();
         file.write(reinterpret_cast<const char*>(&nameLen), sizeof(nameLen));
-        file.write(f.name.c_str(), nameLen);
+        file.write(f.name.data(), nameLen);
         file.write(reinterpret_cast<const char*>(&f.size), sizeof(f.size));
         file.write(reinterpret_cast<const char*>(&f.offset), sizeof(f.offset));
+        file.write(reinterpret_cast<const char*>(&f.flags), sizeof(f.flags));
     }
 
     header.file_count = file_count;
@@ -130,6 +160,7 @@ void Packr::VFS::extract(const std::string &file)
         f.read(&entry.name[0], nameLen);
         f.read(reinterpret_cast<char*>(&entry.size), sizeof(entry.size));
         f.read(reinterpret_cast<char*>(&entry.offset), sizeof(entry.offset));
+        f.read(reinterpret_cast<char*>(&entry.flags), sizeof(entry.flags));
 
         files.push_back(entry);
     }
@@ -141,8 +172,68 @@ void Packr::VFS::extract(const std::string &file)
         f.read(&buffer[0], e.size);
 
         std::ofstream out("extracted/" + e.name, std::ios::binary);
-        out.write(buffer.c_str(), e.size);
+        out.write(buffer.data(), e.size);
 
-        std::cout << e.name << " " << e.size << " " << e.offset << std::endl;
+        std::cout << e.name << ": " << e.size << " bytes with offset " << e.offset << std::endl;
+    }
+}
+
+void Packr::VFS::read_archive_data(const std::string &file, Header &out, std::vector<FileEntry> &entries)
+{
+    if(!std::filesystem::exists(file))
+        throw std::runtime_error("File does not exist.");
+
+    uint32_t size = std::filesystem::file_size(file);
+
+    std::ifstream f(file, std::ios::binary);
+    if(!f)
+        throw std::runtime_error("Could not load file.");
+    
+    Header header;
+    f.read(header.signature, 3);
+    f.read(reinterpret_cast<char*>(&header.file_count), sizeof(header.file_count));
+    f.read(reinterpret_cast<char*>(&header.table_offset), sizeof(header.table_offset));
+
+    out = header;
+
+    f.seekg(header.table_offset);
+
+    for(uint32_t i = 0; i < header.file_count; i++) {
+        uint16_t nameLen;
+        f.read(reinterpret_cast<char*>(&nameLen), sizeof(nameLen));
+
+        FileEntry entry;
+        entry.name.resize(nameLen);
+        f.read(&entry.name[0], nameLen);
+        f.read(reinterpret_cast<char*>(&entry.size), sizeof(entry.size));
+        f.read(reinterpret_cast<char*>(&entry.offset), sizeof(entry.offset));
+        f.read(reinterpret_cast<char*>(&entry.flags), sizeof(entry.flags));
+
+        entries.push_back(entry);
+    }
+}
+
+void Packr::VFS::list()
+{
+    // std::string data = read_file("output.pck");
+    // uint32_t file_count;
+    // memcpy(&file_count, data.data() + 3, sizeof(file_count));
+
+    // std::cout << "File count: " << file_count << '\n';
+    // std::cout << "Table offset: " << tbo << std::endl;
+
+    Header h;
+    std::vector<FileEntry> fe;
+
+    read_archive_data("output.pck", h, fe);
+    std::cout << "Signature: " << h.signature << std::endl;
+    std::cout << "File count: " << h.file_count << std::endl;
+    std::cout << "Table offset: " << h.table_offset << std::endl;
+
+    for(auto &f : fe) {
+        std::cout << "Name: " << f.name << std::endl;
+        std::cout << "Size: " << f.size << std::endl;
+        std::cout << "Offset: " << f.offset << std::endl;
+        std::cout << "Flags: " << f.flags << std::endl;
     }
 }
