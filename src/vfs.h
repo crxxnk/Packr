@@ -5,6 +5,7 @@
 #include <fstream>
 #include <filesystem>
 #include <bitset>
+#include <unordered_map>
 
 //! Use when add encryption, compression, etc.
 enum class bit_flags : uint8_t
@@ -61,10 +62,11 @@ namespace Packr
         void read_archive_data(const std::string &file, Header &out, std::vector<FileEntry> &entries);
         void list();
         void check_pack_errors();
+        FileEntry lookup_file_data(std::string packed_file, std::string lookup_file);
     };
 }
 
-std::string Packr::VFS::read_file(const std::string &path)
+[[nodiscard]] std::string Packr::VFS::read_file(const std::string &path)
 {
     if(!std::filesystem::exists(path))
         throw std::runtime_error("File does not exist.");
@@ -236,4 +238,24 @@ void Packr::VFS::list()
         std::cout << "Offset: " << f.offset << std::endl;
         std::cout << "Flags: " << f.flags << std::endl;
     }
+}
+
+[[nodiscard]] Packr::FileEntry Packr::VFS::lookup_file_data(std::string packed_file, std::string lookup_file)
+{
+    Header h;
+    std::vector<FileEntry> fe;
+
+    if(!std::filesystem::exists(lookup_file))
+        throw std::runtime_error("File does not exist.");
+
+    read_archive_data(packed_file, h, fe);
+    std::unordered_map<std::string, Packr::FileEntry> map;
+
+    for(auto &f : fe) {
+        map[f.name] = f;
+    }
+
+    if(map.find(lookup_file) != map.end())
+        return map[lookup_file];
+    throw std::runtime_error("Could not find file " + lookup_file + " in " + packed_file);
 }
